@@ -7,7 +7,15 @@ import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 
+import com.example.myapplication.BuildConfig;
 import com.example.myapplication.R;
+import com.example.myapplication.data.model.TripActionResponse;
+import com.example.myapplication.network.api.RetrofitClient;
+import com.example.myapplication.utils.SecureTokenManager;
+
+import retrofit2.Call;
+import retrofit2.Callback;
+import retrofit2.Response;
 
 /**
  * PreVerificationActivity - Màn hình giới thiệu quy trình xác thực 2 bước.
@@ -47,11 +55,48 @@ public class PreVerificationActivity extends AppCompatActivity {
         // Bắt đầu xác thực → vào Bước 1
         btnStartVerification.setOnClickListener(v -> openStep1FaceVerify());
 
-        // Bỏ qua → vào thẳng buồng lái
         btnSkipPreVerify.setOnClickListener(v -> {
-            Toast.makeText(this, "Đã bỏ qua xác thực", Toast.LENGTH_SHORT).show();
-            openDriverMonitor();
+            if (BuildConfig.DEBUG && tripId != null && !tripId.trim().isEmpty()) {
+                startTestTrip(btnStartVerification, btnSkipPreVerify);
+            } else {
+                openDriverMonitor();
+            }
         });
+    }
+
+    private void startTestTrip(Button verifyButton, Button skipButton) {
+        String token = SecureTokenManager.getInstance(getApplicationContext()).getToken();
+        if (token == null || token.trim().isEmpty()) {
+            Toast.makeText(this, "Vui lòng đăng nhập lại để bắt đầu chuyến.", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        verifyButton.setEnabled(false);
+        skipButton.setEnabled(false);
+        RetrofitClient.getApiService().startTrip("Bearer " + token.trim(), tripId.trim())
+                .enqueue(new Callback<TripActionResponse>() {
+                    @Override
+                    public void onResponse(Call<TripActionResponse> call, Response<TripActionResponse> response) {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (response.isSuccessful() && response.body() != null && response.body().isSuccess()) {
+                            openDriverMonitor();
+                            return;
+                        }
+                        allowRetry("Máy chủ chưa xác nhận bắt đầu chuyến (HTTP " + response.code() + ").");
+                    }
+
+                    @Override
+                    public void onFailure(Call<TripActionResponse> call, Throwable error) {
+                        if (isFinishing() || isDestroyed()) return;
+                        allowRetry("Chưa nhận được phản hồi. Kiểm tra kết nối rồi thử lại.");
+                    }
+
+                    private void allowRetry(String message) {
+                        verifyButton.setEnabled(true);
+                        skipButton.setEnabled(true);
+                        Toast.makeText(PreVerificationActivity.this, message, Toast.LENGTH_LONG).show();
+                    }
+                });
     }
 
     /** Mở màn hình Bước 1: Xác thực khuôn mặt */

@@ -400,6 +400,7 @@ public class DriverMonitorActivity extends AppCompatActivity {
             return;
         }
 
+        uiManager.btnEndTrip.setEnabled(false);
         Toast.makeText(this, "Đang kết thúc chuyến đi...", Toast.LENGTH_SHORT).show();
         ApiService api = RetrofitClient.getApiService();
         api.endTrip("Bearer " + token, tripId.trim(), null).enqueue(new Callback<TripActionResponse>() {
