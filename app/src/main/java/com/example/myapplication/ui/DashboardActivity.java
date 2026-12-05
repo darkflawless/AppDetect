@@ -13,14 +13,15 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.cardview.widget.CardView;
 import androidx.core.content.ContextCompat;
 
 import com.bumptech.glide.Glide;
+import com.example.myapplication.BuildConfig;
 import com.example.myapplication.R;
 import com.example.myapplication.data.model.AssignmentListResponse;
 import com.example.myapplication.data.model.DriverMeResponse;
-import com.example.myapplication.data.model.TripActionResponse;
 import com.example.myapplication.network.api.ApiService;
 import com.example.myapplication.network.api.AppRestClient;
 import com.example.myapplication.network.api.RetrofitClient;
@@ -28,6 +29,9 @@ import com.example.myapplication.utils.AppConfig;
 import com.example.myapplication.utils.IncidentReportHelper;
 import com.example.myapplication.utils.SecureTokenManager;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 
 import retrofit2.Call;
@@ -37,6 +41,8 @@ import retrofit2.Response;
 public class DashboardActivity extends AppCompatActivity {
 
     private static final String TAG = "DashboardActivity";
+    private static final int HOME_TRIP_LIMIT = 3;
+    private static final String STATE_FULL_SCHEDULE = "fullSchedule";
 
     private TextView tvDashGreeting;
     private TextView tvDashDriverCode;
@@ -52,6 +58,15 @@ public class DashboardActivity extends AppCompatActivity {
     private CardView cvEmptySchedule;
     private ProgressBar pbScheduleLoading;
     private TextView btnRefreshSchedule;
+    private Button btnViewAllSchedule;
+    private List<AssignmentListResponse.AssignmentItem> todaySchedule = Collections.emptyList();
+    private boolean fullSchedule;
+    private final OnBackPressedCallback scheduleBack = new OnBackPressedCallback(false) {
+        @Override
+        public void handleOnBackPressed() {
+            showScheduleTab(false);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,6 +90,7 @@ public class DashboardActivity extends AppCompatActivity {
         cvEmptySchedule = findViewById(R.id.cv_empty_schedule);
         pbScheduleLoading = findViewById(R.id.pb_schedule_loading);
         btnRefreshSchedule = findViewById(R.id.btn_refresh_schedule);
+        btnViewAllSchedule = findViewById(R.id.btn_view_all_schedule);
 
         // Hiển thị thông tin tài xế từ TokenManager
         SecureTokenManager tokenManager = SecureTokenManager.getInstance(getApplicationContext());
@@ -100,9 +116,6 @@ public class DashboardActivity extends AppCompatActivity {
 
         // Tự động fetch profile từ /drivers/me để lấy avatar mới nhất và cập nhật UI
         loadDriverProfile(tokenManager);
-
-        // Tự động tải danh sách phân công hôm nay từ API Backend
-        loadTodaySchedule(tokenManager);
 
         // Nút làm mới lịch phân công
         if (btnRefreshSchedule != null) {
@@ -137,12 +150,40 @@ public class DashboardActivity extends AppCompatActivity {
         if (tabHistory != null)
             tabHistory.setOnClickListener(openHistoryListener);
 
-        // Placeholder cho các chức năng đang hoàn thiện
-        View.OnClickListener placeholder = v -> Toast
-                .makeText(DashboardActivity.this, "Chức năng đang phát triển", Toast.LENGTH_SHORT).show();
+        btnViewAllSchedule.setOnClickListener(v -> showScheduleTab(true));
+        tabSchedule.setOnClickListener(v -> showScheduleTab(true));
+        tabHome.setOnClickListener(v -> showScheduleTab(false));
+        getOnBackPressedDispatcher().addCallback(this, scheduleBack);
+        if (savedInstanceState != null && savedInstanceState.getBoolean(STATE_FULL_SCHEDULE)) {
+            showScheduleTab(true);
+        }
+    }
 
-        if (tabSchedule != null)
-            tabSchedule.setOnClickListener(v -> loadTodaySchedule(tokenManager));
+    private void showScheduleTab(boolean showAll) {
+        if (fullSchedule == showAll) return;
+        fullSchedule = showAll;
+        scheduleBack.setEnabled(showAll);
+        int homeVisibility = showAll ? View.GONE : View.VISIBLE;
+        findViewById(R.id.dashboard_profile_card).setVisibility(homeVisibility);
+        findViewById(R.id.dashboard_menu_title).setVisibility(homeVisibility);
+        findViewById(R.id.dashboard_menu_card).setVisibility(homeVisibility);
+        setTabActive(R.id.home_indicator, R.id.home_label, !showAll);
+        setTabActive(R.id.schedule_indicator, R.id.schedule_label, showAll);
+        renderSchedule();
+        findViewById(R.id.dashboard_scroll).scrollTo(0, 0);
+    }
+
+    private void setTabActive(int indicatorId, int labelId, boolean active) {
+        findViewById(indicatorId).setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+        TextView label = findViewById(labelId);
+        label.setTextColor(ContextCompat.getColor(this, active ? R.color.dash_status_green : R.color.text_secondary));
+        label.setTypeface(null, active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_FULL_SCHEDULE, fullSchedule);
     }
 
     @Override
@@ -252,20 +293,32 @@ public class DashboardActivity extends AppCompatActivity {
      * Hiển thị danh sách các thẻ chuyến đi được phân công trong ngày
      */
     private void renderScheduleList(List<AssignmentListResponse.AssignmentItem> items) {
-        if (llScheduleContainer == null)
-            return;
+        todaySchedule = items == null ? Collections.emptyList() : new ArrayList<>(items);
+        // API đã sắp xếp theo giờ xuất phát. Sắp xếp ổn định để giữ thứ tự giờ trong từng nhóm.
+        todaySchedule.sort(Comparator.comparingInt(item -> schedulePriority(item.getStatus())));
+        renderSchedule();
+    }
+
+    private static int schedulePriority(String status) {
+        if ("IN_PROGRESS".equals(status)) return 0;
+        if ("COMPLETED".equals(status) || "CANCELLED".equals(status)) return 2;
+        return 1;
+    }
+
+    private void renderSchedule() {
         llScheduleContainer.removeAllViews();
-
-        if (items == null || items.isEmpty()) {
-            showEmptySchedule();
-            return;
+        boolean showAllButton = !fullSchedule && todaySchedule.size() > HOME_TRIP_LIMIT;
+        btnViewAllSchedule.setVisibility(showAllButton ? View.VISIBLE : View.GONE);
+        if (showAllButton) {
+            btnViewAllSchedule.setText(getString(R.string.view_all_today_trips, todaySchedule.size()));
         }
-
-        if (cvEmptySchedule != null)
-            cvEmptySchedule.setVisibility(View.GONE);
+        boolean empty = todaySchedule.isEmpty() && pbScheduleLoading.getVisibility() != View.VISIBLE;
+        cvEmptySchedule.setVisibility(empty ? View.VISIBLE : View.GONE);
 
         LayoutInflater inflater = LayoutInflater.from(this);
-        for (AssignmentListResponse.AssignmentItem item : items) {
+        int count = fullSchedule ? todaySchedule.size() : Math.min(HOME_TRIP_LIMIT, todaySchedule.size());
+        for (int i = 0; i < count; i++) {
+            AssignmentListResponse.AssignmentItem item = todaySchedule.get(i);
             View card = inflater.inflate(R.layout.item_assignment_schedule, llScheduleContainer, false);
 
             TextView tvTime = card.findViewById(R.id.tv_item_trip_time);
@@ -336,11 +389,12 @@ public class DashboardActivity extends AppCompatActivity {
                 if (btnReportIncident != null)
                     btnReportIncident.setVisibility(View.GONE);
             } else if ("IN_PROGRESS".equals(status)) {
-                btnStart.setText("Tiếp tục chuyến đi");
+                boolean canResume = BuildConfig.DEBUG || item.canResumeWithoutVerification();
+                btnStart.setText(canResume ? "Tiếp tục chuyến đi" : "Hoàn tất kiểm tra an toàn");
                 btnStart.setEnabled(true);
                 btnStart.setBackgroundResource(R.drawable.bg_btn_start_trip);
-                // Tiếp tục chuyến cũng cần qua xác thực 2 bước
-                btnStart.setOnClickListener(v -> handleStartTrip(item));
+                btnStart.setOnClickListener(v -> openTripScreen(item,
+                        canResume ? DriverMonitorActivity.class : PreVerificationActivity.class));
                 if (btnReportIncident != null) {
                     btnReportIncident.setVisibility(View.VISIBLE);
                     btnReportIncident.setOnClickListener(
@@ -350,7 +404,7 @@ public class DashboardActivity extends AppCompatActivity {
                 btnStart.setText("Bắt đầu chuyến đi");
                 btnStart.setEnabled(true);
                 btnStart.setBackgroundResource(R.drawable.bg_btn_start_trip);
-                btnStart.setOnClickListener(v -> handleStartTrip(item));
+                btnStart.setOnClickListener(v -> openTripScreen(item, PreVerificationActivity.class));
                 if (btnReportIncident != null)
                     btnReportIncident.setVisibility(View.GONE);
             }
@@ -360,73 +414,12 @@ public class DashboardActivity extends AppCompatActivity {
     }
 
     private void showEmptySchedule() {
-        if (llScheduleContainer != null)
-            llScheduleContainer.removeAllViews();
-        if (cvEmptySchedule != null)
-            cvEmptySchedule.setVisibility(View.VISIBLE);
+        pbScheduleLoading.setVisibility(View.GONE);
+        renderScheduleList(Collections.emptyList());
     }
 
-    /**
-     * Bắt đầu chuyến đi: Gọi API backend đổi trạng thái sang IN_PROGRESS, sau đó mở
-     * buồng lái
-     */
-    private void handleStartTrip(AssignmentListResponse.AssignmentItem item) {
-        if (item == null || item.getTripId() == null || item.getTripId().trim().isEmpty()) {
-            startVerificationFlow(item);
-            return;
-        }
-
-        SecureTokenManager tokenManager = SecureTokenManager.getInstance(getApplicationContext());
-        String token = tokenManager.getToken();
-        if (token == null || token.isEmpty()) {
-            startVerificationFlow(item);
-            return;
-        }
-
-        Toast.makeText(this, "Đang khởi động chuyến đi...", Toast.LENGTH_SHORT).show();
-        ApiService api = RetrofitClient.getApiService();
-        api.startTrip("Bearer " + token, item.getTripId().trim()).enqueue(new Callback<TripActionResponse>() {
-            @Override
-            public void onResponse(Call<TripActionResponse> call, Response<TripActionResponse> response) {
-                if (response.isSuccessful()) {
-                    Log.i(TAG, "Đã cập nhật trạng thái chuyến sang IN_PROGRESS trên server");
-                } else {
-                    Log.w(TAG, "startTrip response HTTP: " + response.code());
-                }
-                startVerificationFlow(item);
-            }
-
-            @Override
-            public void onFailure(Call<TripActionResponse> call, Throwable t) {
-                Log.e(TAG, "Lỗi kết nối khi gọi startTrip: " + t.getMessage());
-                startVerificationFlow(item);
-            }
-        });
-    }
-
-    /**
-     * Bắt đầu chuyến đi mới: Chuyển sang màn hình thông báo xác thực 2 bước.
-     * Chỉ chuyến đi bắt đầu lần đầu mới cần xác thực 2 bước.
-     */
-    private void startVerificationFlow(AssignmentListResponse.AssignmentItem item) {
-        Intent intent = new Intent(DashboardActivity.this, PreVerificationActivity.class);
-        if (item != null) {
-            if (item.getTripId() != null)
-                intent.putExtra("TRIP_ID", item.getTripId());
-            if (item.getVehicleId() != null)
-                intent.putExtra("VEHICLE_ID", item.getVehicleId());
-            if (item.getVehiclePlate() != null)
-                intent.putExtra("VEHICLE_PLATE", item.getVehiclePlate());
-        }
-        startActivity(intent);
-    }
-
-    /**
-     * Mọi luồng bắt đầu/tiếp tục chuyến đi đều đi qua màn hình thông báo xác thực 2
-     * bước.
-     */
-    private void startTripFlow(AssignmentListResponse.AssignmentItem item) {
-        Intent intent = new Intent(DashboardActivity.this, PreVerificationActivity.class);
+    private void openTripScreen(AssignmentListResponse.AssignmentItem item, Class<?> screen) {
+        Intent intent = new Intent(DashboardActivity.this, screen);
         if (item != null) {
             if (item.getTripId() != null)
                 intent.putExtra("TRIP_ID", item.getTripId());
