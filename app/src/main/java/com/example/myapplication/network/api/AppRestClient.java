@@ -4,7 +4,6 @@ import android.graphics.Bitmap;
 import android.util.Log;
 
 import com.example.myapplication.data.model.SomnolenceRecordDto;
-import com.example.myapplication.data.model.VehicleLogDto;
 import com.example.myapplication.data.model.VerifyResponseDto;
 import com.example.myapplication.utils.AppConfig;
 import com.google.gson.Gson;
@@ -29,9 +28,8 @@ import okhttp3.logging.HttpLoggingInterceptor;
  * AppRestClient - REST API Client chuẩn Enterprise cho AppDetect:
  * Quản lý toàn bộ vòng đời và kết nối HTTP bất đồng bộ thông qua các DTO:
  * 1. POST /api/verify: Xác thực khuôn mặt tài xế
- * 2. POST /vehicle-logs: Gửi định kỳ GPS (VehicleLogDto)
- * 3. POST /violations: Gửi vi phạm kèm ảnh bằng chứng Multipart
- * 4. POST /somnolence-records: Gửi nhật ký buồn ngủ (SomnolenceRecordDto)
+ * 2. POST /violations: Gửi vi phạm kèm ảnh bằng chứng Multipart
+ * 3. POST /somnolence-records: Gửi nhật ký buồn ngủ (SomnolenceRecordDto)
  */
 public class AppRestClient {
 
@@ -150,30 +148,7 @@ public class AppRestClient {
         });
     }
 
-    // ── 2. Gửi Tọa Độ GPS Định Kỳ (POST /vehicle-logs) ────────────────────────
-    public void sendVehicleLog(VehicleLogDto logDto, Callback callback) {
-        networkExecutor.execute(() -> {
-            try {
-                String jsonStr = gson.toJson(logDto);
-                RequestBody body = RequestBody.create(jsonStr, JSON_MEDIA_TYPE);
-                Request.Builder reqBuilder = new Request.Builder()
-                        .url(buildUrl("vehicle-logs"))
-                        .post(body);
-
-                if (authToken != null && !authToken.trim().isEmpty()) {
-                    reqBuilder.header("Authorization", "Bearer " + authToken.trim());
-                }
-
-                Request request = reqBuilder.build();
-                httpClient.newCall(request)
-                        .enqueue(callback != null ? callback : new DefaultCallback("sendVehicleLog"));
-            } catch (Exception e) {
-                Log.e(TAG, "Lỗi gửi vehicle-log: " + e.getMessage());
-            }
-        });
-    }
-
-    // ── 3. Gửi Vi Phạm & Bằng Chứng Multipart (POST /violations) ─────────────
+    // ── 2. Gửi Vi Phạm & Bằng Chứng Multipart (POST /violations) ─────────────
     public void sendViolation(long driverId, String violationType, Bitmap evidenceBitmap,
             double latitude, double longitude, Callback callback) {
         networkExecutor.execute(() -> {
@@ -214,7 +189,7 @@ public class AppRestClient {
         });
     }
 
-    // ── 4. Gửi Nhật Ký Buồn Ngủ (POST /somnolence-records) ─────────────────────
+    // ── 3. Gửi Nhật Ký Buồn Ngủ (POST /somnolence-records) ─────────────────────
     public void sendSomnolenceRecord(SomnolenceRecordDto somnolenceDto, Callback callback) {
         networkExecutor.execute(() -> {
             try {
