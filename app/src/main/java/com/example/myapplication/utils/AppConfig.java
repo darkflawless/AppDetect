@@ -14,8 +14,6 @@ public final class AppConfig {
     // IP và các Port dịch vụ được inject tự động từ gradle.properties thông qua BuildConfig
     public static final String SERVER_IP = BuildConfig.SERVER_IP;
     public static final int REST_PORT = BuildConfig.REST_PORT;
-    public static final int WS_PORT = BuildConfig.WS_PORT;
-    public static final int UDP_PORT = BuildConfig.UDP_PORT;
     public static final int AI_PORT = BuildConfig.AI_PORT;
     public static final int MQTT_PORT = BuildConfig.MQTT_PORT;
     public static final int MEDIA_PORT = BuildConfig.MEDIA_PORT;
@@ -36,20 +34,12 @@ public final class AppConfig {
         return "tcp://" + SERVER_IP + ":" + MQTT_PORT;
     }
 
-    public static String getPresignedMediaUrl() {
-        return getBaseRestUrl() + "api/v1/media/presigned";
-    }
-
     public static String getStartShiftUrl() {
         return getBaseRestUrl() + "api/v1/shifts/start";
     }
 
     public static String getEndShiftUrl() {
         return getBaseRestUrl() + "api/v1/shifts/end";
-    }
-
-    public static String getWebSocketUrl(long driverId) {
-        return "ws://" + SERVER_IP + ":" + WS_PORT + "/ws/realtime?type=APP&driverId=" + driverId;
     }
 
     public static String getFastApiVerifyUrl() {

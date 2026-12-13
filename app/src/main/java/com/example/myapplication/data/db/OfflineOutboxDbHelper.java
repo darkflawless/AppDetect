@@ -7,27 +7,35 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.util.Log;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 /**
- * OfflineOutboxDbHelper - SQLite Outbox lưu trữ ngoại tuyến trên Android:
- * Đảm bảo các gói tin cảnh báo an toàn KHÔNG BAO GIỜ BỊ MẤT khi xe mất sóng 4G/WiFi.
- * Khi kết nối lại, background worker sẽ tự động đẩy lên EMQX với QoS 1.
+ * OfflineOutboxDbHelper - SQLite Outbox lưu cảnh báo khi điện thoại mất mạng.
+ * Mỗi dòng giữ topic + payload MQTT, và (nếu có) đường dẫn file ảnh bằng chứng chưa tải lên được.
+ * Khi có mạng lại, AppMqttClient.drainOutbox() tải ảnh lên trước, gửi cảnh báo QoS 1,
+ * chờ Broker xác nhận (PUBACK) rồi mới xoá dòng và file ảnh.
  */
 public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
 
     private static final String TAG = "OfflineOutboxDb";
     private static final String DATABASE_NAME = "driverguard_offline.db";
-    private static final int DATABASE_VERSION = 1;
+    // v2: thêm cột image_path để cất ảnh bằng chứng cùng cảnh báo
+    private static final int DATABASE_VERSION = 2;
+    private static final String IMAGE_DIR = "outbox_images";
 
     public static final String TABLE_OUTBOX = "offline_alerts_outbox";
     public static final String COLUMN_ID = "id";
     public static final String COLUMN_TOPIC = "topic";
     public static final String COLUMN_PAYLOAD = "payload";
+    public static final String COLUMN_IMAGE_PATH = "image_path";
     public static final String COLUMN_CREATED_AT = "created_at";
 
     private static OfflineOutboxDbHelper instance;
+    private final File imageDir;
 
     public static synchronized OfflineOutboxDbHelper getInstance(Context context) {
         if (instance == null) {
@@ -38,6 +46,7 @@ public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
 
     public OfflineOutboxDbHelper(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
+        this.imageDir = new File(context.getFilesDir(), IMAGE_DIR);
     }
 
     @Override
@@ -46,6 +55,7 @@ public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
                 + COLUMN_ID + " INTEGER PRIMARY KEY AUTOINCREMENT, "
                 + COLUMN_TOPIC + " TEXT NOT NULL, "
                 + COLUMN_PAYLOAD + " TEXT NOT NULL, "
+                + COLUMN_IMAGE_PATH + " TEXT, "
                 + COLUMN_CREATED_AT + " INTEGER NOT NULL"
                 + ")";
         db.execSQL(createTableSql);
@@ -54,36 +64,50 @@ public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        db.execSQL("DROP TABLE IF EXISTS " + TABLE_OUTBOX);
-        onCreate(db);
+        // Giữ lại các cảnh báo đang chờ gửi, chỉ thêm cột mới
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE " + TABLE_OUTBOX + " ADD COLUMN " + COLUMN_IMAGE_PATH + " TEXT");
+        }
     }
 
     public static class OutboxItem {
         public final long id;
         public final String topic;
         public final String payload;
+        public final String imagePath;
         public final long createdAt;
 
-        public OutboxItem(long id, String topic, String payload, long createdAt) {
+        public OutboxItem(long id, String topic, String payload, String imagePath, long createdAt) {
             this.id = id;
             this.topic = topic;
             this.payload = payload;
+            this.imagePath = imagePath;
             this.createdAt = createdAt;
         }
     }
 
     public synchronized long saveAlert(String topic, String payload) {
+        return saveAlert(topic, payload, null);
+    }
+
+    /**
+     * Lưu cảnh báo vào Outbox. jpegBytes khác null thì ghi ảnh ra file riêng của App và giữ đường dẫn.
+     */
+    public synchronized long saveAlert(String topic, String payload, byte[] jpegBytes) {
+        String imagePath = jpegBytes != null ? writeImage(jpegBytes) : null;
         try {
             SQLiteDatabase db = getWritableDatabase();
             ContentValues values = new ContentValues();
             values.put(COLUMN_TOPIC, topic);
             values.put(COLUMN_PAYLOAD, payload);
+            values.put(COLUMN_IMAGE_PATH, imagePath);
             values.put(COLUMN_CREATED_AT, System.currentTimeMillis());
             long newId = db.insert(TABLE_OUTBOX, null, values);
-            Log.i(TAG, "📦 [Outbox Saved] Đã lưu cảnh báo offline vào SQLite [id=" + newId + ", topic=" + topic + "]");
+            Log.i(TAG, "📦 [Outbox Saved] id=" + newId + ", topic=" + topic + (imagePath != null ? ", có ảnh" : ""));
             return newId;
         } catch (Exception e) {
             Log.e(TAG, "Lỗi lưu Outbox: " + e.getMessage());
+            deleteImage(imagePath);
             return -1;
         }
     }
@@ -108,8 +132,9 @@ public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
                     long id = cursor.getLong(cursor.getColumnIndexOrThrow(COLUMN_ID));
                     String topic = cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_TOPIC));
                     String payload = cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_PAYLOAD));
+                    String imagePath = cursor.getString(cursor.getColumnIndexOrThrow(COLUMN_IMAGE_PATH));
                     long createdAt = cursor.getLong(cursor.getColumnIndexOrThrow(COLUMN_CREATED_AT));
-                    list.add(new OutboxItem(id, topic, payload, createdAt));
+                    list.add(new OutboxItem(id, topic, payload, imagePath, createdAt));
                 } while (cursor.moveToNext());
             }
         } catch (Exception e) {
@@ -120,13 +145,15 @@ public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
         return list;
     }
 
-    public synchronized void deleteAlert(long id) {
+    /** Xoá dòng Outbox và file ảnh đi kèm (gọi sau khi Broker đã xác nhận nhận tin). */
+    public synchronized void deleteAlert(OutboxItem item) {
         try {
             SQLiteDatabase db = getWritableDatabase();
-            db.delete(TABLE_OUTBOX, COLUMN_ID + " = ?", new String[]{String.valueOf(id)});
-            Log.d(TAG, "🗑️ [Outbox Cleared] Đã xóa bản ghi id=" + id + " sau khi gửi thành công lên Broker");
+            db.delete(TABLE_OUTBOX, COLUMN_ID + " = ?", new String[]{String.valueOf(item.id)});
+            deleteImage(item.imagePath);
+            Log.d(TAG, "🗑️ [Outbox Cleared] Đã xóa bản ghi id=" + item.id + " sau khi Broker xác nhận");
         } catch (Exception e) {
-            Log.e(TAG, "Lỗi xóa Outbox bản ghi id=" + id + ": " + e.getMessage());
+            Log.e(TAG, "Lỗi xóa Outbox bản ghi id=" + item.id + ": " + e.getMessage());
         }
     }
 
@@ -144,5 +171,30 @@ public class OfflineOutboxDbHelper extends SQLiteOpenHelper {
             if (cursor != null) cursor.close();
         }
         return 0;
+    }
+
+    private String writeImage(byte[] jpegBytes) {
+        try {
+            if (!imageDir.exists() && !imageDir.mkdirs()) {
+                Log.w(TAG, "Không tạo được thư mục ảnh Outbox");
+                return null;
+            }
+            File file = new File(imageDir, UUID.randomUUID() + ".jpg");
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(jpegBytes);
+            }
+            return file.getAbsolutePath();
+        } catch (Exception e) {
+            Log.e(TAG, "Lỗi ghi ảnh Outbox: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void deleteImage(String imagePath) {
+        if (imagePath == null) return;
+        File file = new File(imagePath);
+        if (file.exists() && !file.delete()) {
+            Log.w(TAG, "Không xoá được ảnh Outbox: " + imagePath);
+        }
     }
 }

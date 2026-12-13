@@ -28,7 +28,7 @@ import okhttp3.logging.HttpLoggingInterceptor;
  * AppRestClient - REST API Client chuẩn Enterprise cho AppDetect:
  * Quản lý toàn bộ vòng đời và kết nối HTTP bất đồng bộ thông qua các DTO:
  * 1. POST /api/verify: Xác thực khuôn mặt tài xế
- * 2. POST /violations: Gửi vi phạm kèm ảnh bằng chứng Multipart
+ * 2. POST /api/v1/media/upload: Gửi ảnh bằng chứng vi phạm (Multipart)
  * 3. POST /somnolence-records: Gửi nhật ký buồn ngủ (SomnolenceRecordDto)
  */
 public class AppRestClient {
@@ -215,72 +215,87 @@ public class AppRestClient {
     public interface SnapshotUploadCallback {
         void onSuccess(String publicUrl);
 
-        void onError(String error);
+        /** jpegBytes: ảnh đã nén (null nếu chưa nén được) để App cất vào Outbox và gửi bù sau. */
+        void onError(String error, byte[] jpegBytes);
     }
 
     /**
-     * Tải ảnh snapshot bằng chứng vi phạm trực tiếp lên Backend
-     * /api/v1/media/upload (Multipart),
-     * sau đó Backend lưu trữ lên MinIO S3 an toàn, không lo lỗi sai lệch AWSv4 Host
-     * signature.
+     * Nén khung hình thành JPEG rồi gửi lên Backend /api/v1/media/upload (multipart, kèm JWT).
+     * Backend tự cất ảnh vào MinIO bằng khoá của mình (không dùng presigned URL: chữ ký
+     * presigned gắn với tên máy nội bộ minio:9000 nên điện thoại ngoài Internet không dùng được).
      */
     public void uploadSnapshotToMinio(Bitmap bitmap, SnapshotUploadCallback callback) {
         if (bitmap == null || bitmap.isRecycled()) {
             if (callback != null)
-                callback.onError("Bitmap null hoặc đã bị recycled");
+                callback.onError("Bitmap null hoặc đã bị recycled", null);
             return;
         }
 
         networkExecutor.execute(() -> {
+            byte[] jpegBytes = null;
             try {
-                // 1. Nén Bitmap sang JPEG
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 75, baos);
-                byte[] jpegBytes = baos.toByteArray();
-
-                // 2. Gửi Multipart HTTP POST lên Backend /api/v1/media/upload
-                RequestBody fileBody = RequestBody.create(jpegBytes, JPEG_MEDIA_TYPE);
-                MultipartBody multipartBody = new MultipartBody.Builder()
-                        .setType(MultipartBody.FORM)
-                        .addFormDataPart("file", "snapshot_" + System.currentTimeMillis() + ".jpg", fileBody)
-                        .addFormDataPart("folder", "snapshots")
-                        .build();
-
-                Request.Builder reqBuilder = new Request.Builder()
-                        .url(buildUrl("api/v1/media/upload"))
-                        .post(multipartBody);
-
-                if (authToken != null && !authToken.trim().isEmpty()) {
-                    reqBuilder.header("Authorization", "Bearer " + authToken.trim());
-                }
-
-                Request uploadReq = reqBuilder.build();
-                Response uploadRes = httpClient.newCall(uploadReq).execute();
-                if (uploadRes.isSuccessful() && uploadRes.body() != null) {
-                    String resJson = uploadRes.body().string();
-                    uploadRes.close();
-
-                    com.google.gson.JsonObject json = gson.fromJson(resJson, com.google.gson.JsonObject.class);
-                    com.google.gson.JsonObject data = json.has("data") ? json.getAsJsonObject("data") : json;
-                    String publicUrl = data.has("public_url") ? data.get("public_url").getAsString() : "";
-
-                    Log.i(TAG, "📸 [Upload Snapshot Thành công] URL: " + publicUrl);
-                    if (callback != null)
-                        callback.onSuccess(publicUrl);
-                } else {
-                    int code = uploadRes != null ? uploadRes.code() : -1;
-                    if (uploadRes != null)
-                        uploadRes.close();
-                    Log.w(TAG, "❌ Lỗi POST /api/v1/media/upload: code " + code);
-                    if (callback != null)
-                        callback.onError("Upload code " + code);
-                }
+                jpegBytes = baos.toByteArray();
             } catch (Exception e) {
-                Log.e(TAG, "❌ Lỗi uploadSnapshotToMinio: " + e.getMessage());
+                Log.e(TAG, "❌ Lỗi nén ảnh snapshot: " + e.getMessage());
+            }
+            if (jpegBytes == null) {
                 if (callback != null)
-                    callback.onError(e.getMessage());
+                    callback.onError("Không nén được ảnh", null);
+                return;
+            }
+
+            String publicUrl = uploadJpegBlocking(jpegBytes);
+            if (callback == null)
+                return;
+            if (publicUrl != null) {
+                callback.onSuccess(publicUrl);
+            } else {
+                callback.onError("Upload thất bại", jpegBytes);
             }
         });
+    }
+
+    /**
+     * Gửi ảnh JPEG lên Backend và CHỜ kết quả (chạy trên luồng nền, không gọi từ UI thread).
+     * Dùng chung cho lần gửi đầu và lúc gửi bù từ Outbox.
+     *
+     * @return public_url của ảnh, hoặc null nếu lỗi (mất mạng, hết hạn token...)
+     */
+    public String uploadJpegBlocking(byte[] jpegBytes) {
+        try {
+            RequestBody fileBody = RequestBody.create(jpegBytes, JPEG_MEDIA_TYPE);
+            MultipartBody multipartBody = new MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", "snapshot_" + System.currentTimeMillis() + ".jpg", fileBody)
+                    .addFormDataPart("folder", "snapshots")
+                    .build();
+
+            Request.Builder reqBuilder = new Request.Builder()
+                    .url(buildUrl("api/v1/media/upload"))
+                    .post(multipartBody);
+
+            if (authToken != null && !authToken.trim().isEmpty()) {
+                reqBuilder.header("Authorization", "Bearer " + authToken.trim());
+            }
+
+            try (Response uploadRes = httpClient.newCall(reqBuilder.build()).execute()) {
+                if (uploadRes.isSuccessful() && uploadRes.body() != null) {
+                    String resJson = uploadRes.body().string();
+                    com.google.gson.JsonObject json = gson.fromJson(resJson, com.google.gson.JsonObject.class);
+                    com.google.gson.JsonObject data = json.has("data") ? json.getAsJsonObject("data") : json;
+                    String publicUrl = data.has("public_url") ? data.get("public_url").getAsString() : null;
+                    Log.i(TAG, "📸 [Upload Snapshot Thành công] URL: " + publicUrl);
+                    return (publicUrl != null && !publicUrl.isEmpty()) ? publicUrl : null;
+                }
+                Log.w(TAG, "❌ Lỗi POST /api/v1/media/upload: code " + uploadRes.code());
+                return null;
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "❌ Lỗi upload snapshot: " + e.getMessage());
+            return null;
+        }
     }
 
     private static class DefaultCallback implements Callback {

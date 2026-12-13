@@ -25,8 +25,6 @@ import com.example.myapplication.data.model.TripActionResponse;
 import com.example.myapplication.network.api.ApiService;
 import com.example.myapplication.network.api.AppRestClient;
 import com.example.myapplication.network.api.RetrofitClient;
-import com.example.myapplication.network.stream.UdpFrameSender;
-import com.example.myapplication.network.websocket.AppWebSocketClient;
 import com.example.myapplication.network.mqtt.AppMqttClient;
 import android.location.Location;
 import com.example.myapplication.service.LocationTrackingService;
@@ -46,7 +44,7 @@ import java.util.List;
  * giao tiếp giữa các module:
  * - CameraManager (Thu nhận hình ảnh)
  * - DetectionPipeline (Bộ máy AI on-device)
- * - UdpFrameSender & AppWebSocketClient (Mạng truyền dẫn)
+ * - AppMqttClient & AppRestClient (Mạng: MQTT cho GPS/cảnh báo, HTTP cho ảnh)
  * - LocationTrackingService (Định vị GPS nền)
  * - UiManager (Hiển thị giao diện & cảnh báo)
  */
@@ -58,8 +56,6 @@ public class DriverMonitorActivity extends AppCompatActivity {
     private UiManager uiManager;
     private CameraManager cameraManager;
     private DetectionPipeline detectionPipeline;
-    private UdpFrameSender udpSender;
-    private AppWebSocketClient wsClient;
 
     // Dữ liệu hành trình & phương tiện
     private String tripId;
@@ -213,16 +209,10 @@ public class DriverMonitorActivity extends AppCompatActivity {
     }
 
     /**
-     * Callback nhận Frame ảnh Bitmap từ CameraManager:
-     * Tách làm 2 nhánh độc lập: Gửi UDP Stream và Chạy AI Detection Pipeline
+     * Callback nhận Frame ảnh Bitmap từ CameraManager: chạy AI ngay trên máy
+     * (không gửi video đi đâu).
      */
     private void onFrameCaptured(Bitmap bitmap, long timestampMs) {
-        // Nhánh 1: Gửi UDP video frame
-        if (udpSender != null) {
-            udpSender.sendFrame(bitmap);
-        }
-
-        // Nhánh 2: Chạy AI On-Device
         detectionPipeline.processFrame(bitmap, timestampMs, (detections, dResult, fps, imgW, imgH) -> {
             runOnUiThread(() -> uiManager.updateUI(detections, dResult, fps, imgW, imgH));
             checkAndSendAlerts(bitmap, detections, dResult);
@@ -230,10 +220,7 @@ public class DriverMonitorActivity extends AppCompatActivity {
     }
 
     /**
-     * Kiểm tra kết quả AI và gửi cảnh báo WebSocket + POST /violations (Multipart)
-     */
-    /**
-     * Kiểm tra kết quả AI và gửi cảnh báo MQTT QoS 1 + Tải snapshot MinIO S3
+     * Kiểm tra kết quả AI: tải snapshot qua Backend (multipart) rồi gửi cảnh báo MQTT QoS 1
      */
     private void checkAndSendAlerts(Bitmap currentFrame, List<Detection> detections,
             DrowsinessDetector.DrowsinessResult dResult) {
@@ -251,41 +238,8 @@ public class DriverMonitorActivity extends AppCompatActivity {
         if (dResult != null && dResult.isDrowsy) {
             if (now - lastDrowsyAlertTime > ALERT_COOLDOWN_MS) {
                 lastDrowsyAlertTime = now;
-                float ear = dResult.ear;
-                float mar = dResult.mar;
-
-                // Upload ảnh snapshot trực tiếp lên MinIO S3 qua Presigned URL
-                AppRestClient.getInstance().uploadSnapshotToMinio(currentFrame,
-                        new AppRestClient.SnapshotUploadCallback() {
-                            @Override
-                            public void onSuccess(String publicUrl) {
-                                AppMqttClient.getInstance().publishSafetyAlert(
-                                        targetVehicle,
-                                        targetDriver,
-                                        targetShift,
-                                        "DROWSINESS", "CRITICAL",
-                                        lat, lng, speedKmh,
-                                        ear, mar, -5.0f, 0.0f, 0.45f,
-                                        publicUrl);
-                            }
-
-                            @Override
-                            public void onError(String error) {
-                                // Khi mất mạng/lỗi upload, vẫn đẩy cảnh báo lên MQTT (tự đệm vào SQLite Outbox)
-                                AppMqttClient.getInstance().publishSafetyAlert(
-                                        targetVehicle,
-                                        targetDriver,
-                                        targetShift,
-                                        "DROWSINESS", "CRITICAL",
-                                        lat, lng, speedKmh,
-                                        ear, mar, -5.0f, 0.0f, 0.45f,
-                                        null);
-                            }
-                        });
-
-                if (wsClient != null) {
-                    wsClient.sendRealtimeAlert(AppConfig.DEFAULT_DRIVER_ID, "DROWSY", "Tài xế có dấu hiệu ngủ gật!");
-                }
+                sendAlertWithSnapshot(currentFrame, dResult, "DROWSINESS", "CRITICAL",
+                        targetVehicle, targetDriver, targetShift, lat, lng, speedKmh);
             }
         }
 
@@ -293,72 +247,42 @@ public class DriverMonitorActivity extends AppCompatActivity {
         if (dResult != null && dResult.isDistracted) {
             if (now - lastDistractedAlertTime > ALERT_COOLDOWN_MS) {
                 lastDistractedAlertTime = now;
-                float ear = dResult.ear;
-                float mar = dResult.mar;
-
-                AppRestClient.getInstance().uploadSnapshotToMinio(currentFrame,
-                        new AppRestClient.SnapshotUploadCallback() {
-                            @Override
-                            public void onSuccess(String publicUrl) {
-                                AppMqttClient.getInstance().publishSafetyAlert(
-                                        targetVehicle,
-                                        targetDriver,
-                                        targetShift,
-                                        "DISTRACTION", "HIGH",
-                                        lat, lng, speedKmh,
-                                        ear, mar, 0.0f, 30.0f, 0.0f,
-                                        publicUrl);
-                            }
-
-                            @Override
-                            public void onError(String error) {
-                                AppMqttClient.getInstance().publishSafetyAlert(
-                                        targetVehicle,
-                                        targetDriver,
-                                        targetShift,
-                                        "DISTRACTION", "HIGH",
-                                        lat, lng, speedKmh,
-                                        ear, mar, 0.0f, 30.0f, 0.0f,
-                                        null);
-                            }
-                        });
-
-                if (wsClient != null) {
-                    wsClient.sendRealtimeAlert(AppConfig.DEFAULT_DRIVER_ID, "DISTRACTED",
-                            "Tài xế quay đầu mất tập trung!");
-                }
+                sendAlertWithSnapshot(currentFrame, dResult, "DISTRACTION", "HIGH",
+                        targetVehicle, targetDriver, targetShift, lat, lng, speedKmh);
             }
         }
     }
 
+    /**
+     * Gửi ảnh bằng chứng lên Backend trước, rồi gửi cảnh báo MQTT QoS 1 kèm link ảnh.
+     * Tải ảnh lỗi (thường do mất mạng) thì cảnh báo được cất CÙNG ảnh vào SQLite Outbox để gửi bù.
+     * Chỉ số gửi đi là số đo thật từ AI: EAR, MAR, góc đầu pitch/yaw (PERCLOS chưa tính nên bỏ trống).
+     */
+    private void sendAlertWithSnapshot(Bitmap frame, DrowsinessDetector.DrowsinessResult dResult,
+            String alertType, String severity,
+            String vehicle, String driver, String shift,
+            double lat, double lng, float speedKmh) {
+        final float ear = dResult.ear;
+        final float mar = dResult.mar;
+        final Float pitch = dResult.headEulerX;
+        final Float yaw = dResult.headEulerY;
+
+        AppRestClient.getInstance().uploadSnapshotToMinio(frame, new AppRestClient.SnapshotUploadCallback() {
+            @Override
+            public void onSuccess(String publicUrl) {
+                AppMqttClient.getInstance().publishSafetyAlert(vehicle, driver, shift, alertType, severity,
+                        lat, lng, speedKmh, ear, mar, pitch, yaw, null, publicUrl, null);
+            }
+
+            @Override
+            public void onError(String error, byte[] jpegBytes) {
+                AppMqttClient.getInstance().publishSafetyAlert(vehicle, driver, shift, alertType, severity,
+                        lat, lng, speedKmh, ear, mar, pitch, yaw, null, null, jpegBytes);
+            }
+        });
+    }
+
     private void initNetworkStreaming() {
-        udpSender = new UdpFrameSender(AppConfig.SERVER_IP, AppConfig.UDP_PORT, AppConfig.DEFAULT_DRIVER_ID);
-        wsClient = new AppWebSocketClient(AppConfig.SERVER_IP, AppConfig.DEFAULT_DRIVER_ID,
-                new AppWebSocketClient.StreamCommandListener() {
-                    @Override
-                    public void onStartStream() {
-                        udpSender.startStreaming();
-                        Log.i(TAG, "✅ START_STREAM từ Backend");
-                    }
-
-                    @Override
-                    public void onStopStream() {
-                        udpSender.stopStreaming();
-                        Log.i(TAG, "⏹ STOP_STREAM từ Backend");
-                    }
-
-                    @Override
-                    public void onConnected() {
-                        runOnUiThread(() -> Toast
-                                .makeText(DriverMonitorActivity.this, "Đã kết nối Backend", Toast.LENGTH_SHORT).show());
-                    }
-
-                    @Override
-                    public void onDisconnected() {
-                        Log.w(TAG, "Mất kết nối Backend");
-                    }
-                });
-        wsClient.connect();
         AppMqttClient.getInstance().setBlackspotWarningListener((spotName, distanceMeters, message, hazardType) -> {
             Log.w(TAG, "🚨 Nhận cảnh báo vùng nguy hiểm trên điện thoại: " + spotName + " (" + distanceMeters + "m)");
             if (uiManager != null) {
@@ -460,10 +384,6 @@ public class DriverMonitorActivity extends AppCompatActivity {
             cameraManager.stopCamera();
         if (detectionPipeline != null)
             detectionPipeline.close();
-        if (wsClient != null)
-            wsClient.disconnect();
-        if (udpSender != null)
-            udpSender.close();
         AppMqttClient.getInstance().setBlackspotWarningListener(null);
         AppMqttClient.getInstance().disconnect();
         LocationTrackingService.stop(this);

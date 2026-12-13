@@ -19,18 +19,27 @@ import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 
+import com.example.myapplication.network.api.AppRestClient;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * AppMqttClient - Client MQTT v3/v5 chuẩn cho DriverGuard Mobile Edge:
  * 1. Publish GPS Telemetry định kỳ lên driverguard/telemetry/{vehicle_id}/gps (QoS 0)
  * 2. Publish Safety Alerts tức thời lên driverguard/alerts/{vehicle_id}/{alert_type} (QoS 1)
- * 3. Tự động lưu trữ ngoại tuyến qua SQLite Outbox nếu mất kết nối 4G/WiFi
- * 4. Tự động quét và đẩy lại toàn bộ Outbox ngay khi khôi phục mạng
+ * 3. Lưu cảnh báo (kèm ảnh nếu chưa tải lên được) vào SQLite Outbox khi mất mạng
+ * 4. Có mạng lại: chờ ngẫu nhiên 0-30 giây rồi gửi bù, chỉ xoá khỏi Outbox khi Broker xác nhận
+ * 5. Nhận cảnh báo điểm đen trên topic riêng của xe: driverguard/warnings/{vehicle_id}
  */
 public class AppMqttClient {
 
@@ -38,6 +47,11 @@ public class AppMqttClient {
 
     private static AppMqttClient instance;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService drainScheduler = Executors.newSingleThreadScheduledExecutor();
+    private final AtomicBoolean draining = new AtomicBoolean(false);
+    private static final long DRAIN_JITTER_MAX_MS = 30_000L;
+    private static final int DRAIN_BATCH_SIZE = 50;
+    private static final long PUBACK_TIMEOUT_MS = 10_000L;
     private final Gson gson = new Gson();
 
     private MqttAsyncClient mqttClient;
@@ -97,8 +111,7 @@ public class AppMqttClient {
     private void subscribeToWarningTopics() {
         if (mqttClient == null || !mqttClient.isConnected()) return;
         try {
-            mqttClient.subscribe("driverguard/warnings/all", 1);
-            Log.i(TAG, "🔔 Đã đăng ký nhận cảnh báo Geofence: driverguard/warnings/all");
+            // Chỉ nghe topic riêng của xe mình: không nhận cảnh báo điểm đen của xe khác
             if (subscribedVehicleId != null && !subscribedVehicleId.isEmpty()) {
                 String vehicleTopic = "driverguard/warnings/" + subscribedVehicleId;
                 mqttClient.subscribe(vehicleTopic, 1);
@@ -146,8 +159,9 @@ public class AppMqttClient {
                         if (statusListener != null) {
                             statusListener.onConnected();
                         }
-                        // Quét và xả toàn bộ hàng đợi SQLite Outbox khi có mạng
-                        drainOutbox();
+                        // Gửi bù Outbox sau một khoảng chờ ngẫu nhiên 0-30 giây: khi cả vùng mất sóng rồi có lại,
+                        // các máy không dồn cảnh báo + ảnh lên server cùng một lúc.
+                        scheduleDrainWithJitter();
                         // Tự động đăng ký nhận cảnh báo điểm đen Geofence từ Backend
                         subscribeToWarningTopics();
                     }
@@ -213,7 +227,7 @@ public class AppMqttClient {
                     ? obj.get("message").getAsString()
                     : ("CẢNH BÁO: Đang tiến vào vùng nguy hiểm " + spotName + " (cách " + distanceMeters + "m)!");
 
-            // Khử trùng lặp khi nhận đồng thời từ topic riêng của xe và topic /all trong 2 giây
+            // Khử trùng lặp: QoS 1 có thể giao lại cùng một cảnh báo trong thời gian ngắn
             String dedupKey = spotId + "_" + spotName;
             long now = System.currentTimeMillis();
             if (dedupKey.equals(lastWarningDedupKey) && (now - lastWarningDedupTimeMs) < 2000L) {
@@ -276,14 +290,16 @@ public class AppMqttClient {
     }
 
     /**
-     * 2. Gửi Cảnh báo an toàn lên topic driverguard/alerts/{vehicle_id}/{alert_type} (QoS 1)
-     * Kèm fallback tự động vào SQLite Outbox nếu không có mạng.
+     * 2. Gửi Cảnh báo an toàn lên topic driverguard/alerts/{vehicle_id}/{alert_type} (QoS 1).
+     * - pitch/yaw/perclos có thể null: chỉ gửi chỉ số đo được thật.
+     * - pendingJpeg khác null nghĩa là ảnh chưa tải lên được (thường do mất mạng): cất cảnh báo
+     *   CÙNG ảnh vào SQLite Outbox, gửi bù sau để không mất bằng chứng.
      */
     public void publishSafetyAlert(String vehicleId, String driverId, String shiftId,
                                    String alertType, String severity,
                                    double latitude, double longitude, float speedKmh,
-                                   float ear, float mar, float pitch, float yaw, float perclos,
-                                   String snapshotUrl) {
+                                   float ear, float mar, Float pitch, Float yaw, Float perclos,
+                                   String snapshotUrl, byte[] pendingJpeg) {
         executor.execute(() -> {
             try {
                 String topic = "driverguard/alerts/" + vehicleId + "/" + alertType;
@@ -307,9 +323,9 @@ public class AppMqttClient {
                 JsonObject biometrics = new JsonObject();
                 biometrics.addProperty("ear", ear);
                 biometrics.addProperty("mar", mar);
-                biometrics.addProperty("pitch_deg", pitch);
-                biometrics.addProperty("yaw_deg", yaw);
-                biometrics.addProperty("perclos_60s", perclos);
+                if (pitch != null) biometrics.addProperty("pitch_deg", pitch);
+                if (yaw != null) biometrics.addProperty("yaw_deg", yaw);
+                if (perclos != null) biometrics.addProperty("perclos_60s", perclos);
                 root.add("biometrics", biometrics);
 
                 JsonObject evidence = new JsonObject();
@@ -318,6 +334,16 @@ public class AppMqttClient {
                 root.add("evidence", evidence);
 
                 String payload = gson.toJson(root);
+
+                if (pendingJpeg != null) {
+                    Log.w(TAG, "⚠️ Ảnh chưa tải lên được: cất cảnh báo kèm ảnh vào SQLite Outbox");
+                    if (outboxDb != null) {
+                        outboxDb.saveAlert(topic, payload, pendingJpeg);
+                    }
+                    // Vẫn đang có MQTT (lỗi do server/ảnh chứ không phải mất sóng): thử gửi bù ngay
+                    drainOutbox();
+                    return;
+                }
 
                 if (isConnected()) {
                     MqttMessage message = new MqttMessage(payload.getBytes());
@@ -349,42 +375,84 @@ public class AppMqttClient {
         });
     }
 
+    private void scheduleDrainWithJitter() {
+        long delayMs = ThreadLocalRandom.current().nextLong(0, DRAIN_JITTER_MAX_MS + 1);
+        Log.i(TAG, "⏳ Sẽ gửi bù Outbox sau " + delayMs + " ms");
+        drainScheduler.schedule(this::drainOutbox, delayMs, TimeUnit.MILLISECONDS);
+    }
+
     /**
-     * 3. Xả hàng đợi ngoại tuyến SQLite Outbox
+     * 3. Gửi bù SQLite Outbox, theo thứ tự cũ trước mới sau, từng lô 50 tin cho tới khi hết:
+     *    tải ảnh (nếu có) → gắn link vào payload → publish QoS 1 → CHỜ Broker xác nhận (PUBACK)
+     *    → mới xoá dòng và file ảnh. Lỗi ở bước nào thì dừng, giữ nguyên phần còn lại cho lần sau.
      */
     public void drainOutbox() {
         if (!isConnected() || outboxDb == null) {
             return;
         }
+        if (!draining.compareAndSet(false, true)) {
+            return; // đang có một lượt gửi bù chạy
+        }
 
         executor.execute(() -> {
+            int sent = 0;
             try {
-                List<OfflineOutboxDbHelper.OutboxItem> pendingList = outboxDb.getPendingAlerts(50);
-                if (pendingList.isEmpty()) {
-                    return;
-                }
+                List<OfflineOutboxDbHelper.OutboxItem> batch;
+                outer:
+                while (!(batch = outboxDb.getPendingAlerts(DRAIN_BATCH_SIZE)).isEmpty()) {
+                    Log.i(TAG, "📦 Đang gửi bù " + batch.size() + " cảnh báo từ SQLite Outbox...");
+                    for (OfflineOutboxDbHelper.OutboxItem item : batch) {
+                        if (!isConnected()) break outer;
 
-                Log.i(TAG, "📦 Đang đồng bộ " + pendingList.size() + " cảnh báo từ SQLite Outbox lên Broker...");
+                        String payload = item.payload;
+                        if (item.imagePath != null) {
+                            File image = new File(item.imagePath);
+                            if (image.exists()) {
+                                String url = AppRestClient.getInstance().uploadJpegBlocking(readFile(image));
+                                if (url == null) {
+                                    Log.w(TAG, "Tải ảnh Outbox chưa được, để lần sau (id=" + item.id + ")");
+                                    break outer;
+                                }
+                                payload = withSnapshotUrl(payload, url);
+                            }
+                        }
 
-                for (OfflineOutboxDbHelper.OutboxItem item : pendingList) {
-                    if (!isConnected()) break;
-
-                    try {
-                        MqttMessage msg = new MqttMessage(item.payload.getBytes());
+                        MqttMessage msg = new MqttMessage(payload.getBytes());
                         msg.setQos(1);
-                        mqttClient.publish(item.topic, msg);
-                        outboxDb.deleteAlert(item.id);
-                        Thread.sleep(100); // Giãn cách ngắn tránh nghẽn
-                    } catch (Exception e) {
-                        Log.e(TAG, "Lỗi gửi bản ghi outbox id=" + item.id + ": " + e.getMessage());
-                        break;
+                        IMqttDeliveryToken token = mqttClient.publish(item.topic, msg);
+                        token.waitForCompletion(PUBACK_TIMEOUT_MS); // chờ PUBACK từ Broker
+                        outboxDb.deleteAlert(item);
+                        sent++;
+                        Thread.sleep(100); // giãn cách ngắn tránh nghẽn
                     }
                 }
-                Log.i(TAG, "✅ Hoàn tất xả SQLite Outbox");
+                Log.i(TAG, "✅ Gửi bù Outbox xong: " + sent + " cảnh báo");
             } catch (Exception e) {
-                Log.e(TAG, "Lỗi drainOutbox: " + e.getMessage());
+                Log.e(TAG, "Dừng gửi bù Outbox (đã gửi " + sent + "): " + e.getMessage());
+            } finally {
+                draining.set(false);
             }
         });
+    }
+
+    private String withSnapshotUrl(String payload, String url) {
+        JsonObject root = JsonParser.parseString(payload).getAsJsonObject();
+        JsonObject evidence = root.has("evidence") ? root.getAsJsonObject("evidence") : new JsonObject();
+        evidence.addProperty("snapshot_url", url);
+        root.add("evidence", evidence);
+        return gson.toJson(root);
+    }
+
+    private static byte[] readFile(File file) throws java.io.IOException {
+        try (FileInputStream in = new FileInputStream(file);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
     }
 
     public void disconnect() {
