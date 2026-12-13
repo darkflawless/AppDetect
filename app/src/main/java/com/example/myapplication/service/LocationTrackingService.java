@@ -18,8 +18,6 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 import com.example.myapplication.R;
-import com.example.myapplication.data.model.VehicleLogDto;
-import com.example.myapplication.network.api.AppRestClient;
 import com.example.myapplication.network.mqtt.AppMqttClient;
 import com.example.myapplication.utils.AppConfig;
 import com.google.android.gms.location.FusedLocationProviderClient;
@@ -186,10 +184,6 @@ public class LocationTrackingService extends Service {
 
         // 1. Giao thức mới: Publish MQTT Telemetry QoS 0
         AppMqttClient.getInstance().publishTelemetry(targetVehicle, lat, lng, speedKmh);
-
-        // 2. Gửi REST API phụ trợ
-        VehicleLogDto dto = new VehicleLogDto(AppConfig.DEFAULT_DRIVER_ID, targetVehicle, lat, lng, speedMps);
-        AppRestClient.getInstance().sendVehicleLog(dto, null);
     }
 
     private void createNotificationChannel() {
