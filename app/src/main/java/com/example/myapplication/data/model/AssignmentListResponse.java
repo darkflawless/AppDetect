@@ -70,6 +70,9 @@ public class AssignmentListResponse {
         @SerializedName("status")
         private String status;
 
+        @SerializedName("canResumeWithoutVerification")
+        private boolean canResumeWithoutVerification;
+
         @SerializedName("plannedStartTime")
         private String plannedStartTime;
 
@@ -100,6 +103,7 @@ public class AssignmentListResponse {
         public String getEndLocation() { return endLocation; }
         public Double getDistanceKm() { return distanceKm; }
         public String getStatus() { return status; }
+        public boolean canResumeWithoutVerification() { return canResumeWithoutVerification; }
         public String getPlannedStartTime() { return plannedStartTime; }
         public String getPlannedEndTime() { return plannedEndTime; }
         public String getStartTime() { return startTime; }

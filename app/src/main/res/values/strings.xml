@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">My Application</string>
+    <string name="view_all_today_trips">Xem tất cả (%1$d chuyến)</string>
 </resources>

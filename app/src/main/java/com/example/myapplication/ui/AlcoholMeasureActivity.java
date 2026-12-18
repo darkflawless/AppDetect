@@ -40,6 +40,7 @@ import androidx.core.app.ActivityCompat;
 import com.example.myapplication.R;
 import com.example.myapplication.data.model.AlcoholRecordRequest;
 import com.example.myapplication.data.model.AlcoholRecordResponse;
+import com.example.myapplication.data.model.TripActionResponse;
 import com.example.myapplication.network.api.RetrofitClient;
 import com.example.myapplication.utils.SecureTokenManager;
 import com.google.gson.Gson;
@@ -97,6 +98,7 @@ public class AlcoholMeasureActivity extends AppCompatActivity {
     // Dữ liệu đo & Intent
     private double currentAlcoholLevel = -1.0;
     private boolean measurementDone = false;
+    private boolean alcoholCheckPassed = false;
     private String driverId;
     private String tripId;
     private String vehicleId;
@@ -497,6 +499,19 @@ public class AlcoholMeasureActivity extends AppCompatActivity {
             return;
         }
 
+        String token = SecureTokenManager.getInstance(getApplicationContext()).getToken();
+        if (token == null || token.trim().isEmpty()) {
+            setStatus("Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.");
+            return;
+        }
+        String bearerToken = "Bearer " + token.trim();
+        btnSubmit.setEnabled(false);
+        btnMeasure.setEnabled(false);
+        if (alcoholCheckPassed) {
+            startVerifiedTrip(bearerToken);
+            return;
+        }
+
         // Tạo format ISO-8601 measurementTime (ví dụ: 2026-11-21T01:00:00)
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.getDefault());
         String currentTimeIso = sdf.format(new Date());
@@ -509,11 +524,7 @@ public class AlcoholMeasureActivity extends AppCompatActivity {
                 "Kiểm tra nồng độ cồn trước khi bắt đầu ca lái"
         );
 
-        String token = SecureTokenManager.getInstance(getApplicationContext()).getToken();
-        String bearerToken = (token != null && !token.isEmpty()) ? "Bearer " + token.trim() : "";
-
         setStatus("Đang gửi kết quả lên hệ thống...");
-        btnSubmit.setEnabled(false);
 
         Log.i(TAG, "POST /alcohol-records Body: " + new Gson().toJson(request));
 
@@ -523,12 +534,24 @@ public class AlcoholMeasureActivity extends AppCompatActivity {
                     @Override
                     public void onResponse(@NonNull Call<AlcoholRecordResponse> call,
                                            @NonNull Response<AlcoholRecordResponse> response) {
-                        btnSubmit.setEnabled(true);
+                        if (isFinishing() || isDestroyed()) return;
                         if (response.isSuccessful()) {
-                            Log.i(TAG, "Gửi kết quả đo thành công! HTTP " + response.code());
                             AlcoholRecordResponse recordResponse = response.body();
-                            handleAlcoholResult(recordResponse);
+                            if (recordResponse == null || !recordResponse.isSuccess()
+                                    || recordResponse.getData() == null
+                                    || recordResponse.getData().getViolation() == null) {
+                                btnSubmit.setEnabled(true);
+                                btnMeasure.setEnabled(true);
+                                setStatus("Máy chủ chưa xác nhận kết quả đo. Vui lòng thử lại.");
+                            } else if (recordResponse.getData().isViolation()) {
+                                showAlcoholFailedDialog();
+                            } else {
+                                alcoholCheckPassed = true;
+                                startVerifiedTrip(bearerToken);
+                            }
                         } else {
+                            btnSubmit.setEnabled(true);
+                            btnMeasure.setEnabled(true);
                             String errBody = "";
                             try {
                                 if (response.errorBody() != null) {
@@ -556,7 +579,9 @@ public class AlcoholMeasureActivity extends AppCompatActivity {
 
                     @Override
                     public void onFailure(@NonNull Call<AlcoholRecordResponse> call, @NonNull Throwable t) {
+                        if (isFinishing() || isDestroyed()) return;
                         btnSubmit.setEnabled(true);
+                        btnMeasure.setEnabled(true);
                         Log.e(TAG, "Lỗi kết nối khi gửi kết quả: " + t.getMessage());
                         runOnUiThread(() -> {
                             Toast.makeText(AlcoholMeasureActivity.this, "Lỗi kết nối mạng: " + t.getMessage(), Toast.LENGTH_LONG).show();
@@ -566,24 +591,40 @@ public class AlcoholMeasureActivity extends AppCompatActivity {
                 });
     }
 
-    private void handleAlcoholResult(AlcoholRecordResponse response) {
-        runOnUiThread(() -> {
-            boolean isViolation = false;
-            if (response != null && response.getData() != null && response.getData().getViolation() != null) {
-                isViolation = response.getData().isViolation();
-            } else {
-                isViolation = (currentAlcoholLevel > ALCOHOL_THRESHOLD);
-            }
+    private void startVerifiedTrip(String bearerToken) {
+        if (tripId == null || tripId.trim().isEmpty()) {
+            proceedToMonitor();
+            return;
+        }
 
-            if (isViolation) {
-                // Vi phạm nồng độ cồn (data.violation == true)
-                showAlcoholFailedDialog();
-            } else {
-                // Đủ điều kiện lái xe
-                Toast.makeText(this, "Xác nhận đủ điều kiện an toàn lái xe!", Toast.LENGTH_SHORT).show();
-                proceedToMonitor();
-            }
-        });
+        setStatus("Đang bắt đầu chuyến đi...");
+        RetrofitClient.getApiService().startTrip(bearerToken, tripId.trim())
+                .enqueue(new Callback<TripActionResponse>() {
+                    @Override
+                    public void onResponse(@NonNull Call<TripActionResponse> call,
+                                           @NonNull Response<TripActionResponse> response) {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (response.isSuccessful() && response.body() != null && response.body().isSuccess()) {
+                            proceedToMonitor();
+                        } else {
+                            Log.w(TAG, "Bắt đầu chuyến đi thất bại: HTTP " + response.code());
+                            enableStartRetry();
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(@NonNull Call<TripActionResponse> call, @NonNull Throwable t) {
+                        if (isFinishing() || isDestroyed()) return;
+                        Log.w(TAG, "Không thể kết nối khi bắt đầu chuyến đi", t);
+                        enableStartRetry();
+                    }
+                });
+    }
+
+    private void enableStartRetry() {
+        setStatus("Đã lưu kết quả đo. Chưa thể bắt đầu chuyến đi, vui lòng thử lại.");
+        btnSubmit.setText("Thử bắt đầu lại");
+        btnSubmit.setEnabled(true);
     }
 
     private void showAlcoholFailedDialog() {
