@@ -66,10 +66,7 @@ public class UiManager {
         blackspotWarningTitle = activity.findViewById(R.id.blackspot_warning_title);
         blackspotWarningDetail = activity.findViewById(R.id.blackspot_warning_detail);
 
-        // setupSoundToggle(); // Tạm tắt nút khi AlertSoundManager chưa có API bật/tắt tiếng.
-        if (btnToggleSound != null) {
-            btnToggleSound.setVisibility(View.GONE);
-        }
+        setupSoundToggle();
     }
 
     public void showBlackspotWarning(String spotName, long distanceMeters, String message) {
@@ -179,7 +176,6 @@ public class UiManager {
         }
     }
 
-    /*
     private void setupSoundToggle() {
         android.content.SharedPreferences prefs = activity.getSharedPreferences("app_settings", android.content.Context.MODE_PRIVATE);
         boolean defaultMuted = prefs.getBoolean("sound_muted", true); // Mặc định tắt tiếng để không ồn khi test
@@ -207,7 +203,6 @@ public class UiManager {
             btnToggleSound.setText(alertSoundManager.isMuted() ? "🔇" : "🔊");
         }
     }
-    */
 
     public void stopAlertSound() {
         if (alertSoundManager != null) {
