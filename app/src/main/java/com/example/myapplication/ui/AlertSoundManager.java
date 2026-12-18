@@ -13,13 +13,38 @@ public class AlertSoundManager {
     private ToneGenerator toneGenerator;
     private long lastToneTime = 0;
     private boolean isAlertActive = false;
+    private boolean isMuted = true; // Mặc định tắt tiếng để không gây ồn khi kiểm thử
 
     // Khoảng cách nhịp bíp để tạo chuỗi cảnh báo khẩn cấp dồn dập
     private static final long BEEP_INTERVAL_MS = 600;
     private static final int BEEP_DURATION_MS = 500;
 
     public AlertSoundManager() {
-        init();
+        this(true);
+    }
+
+    public AlertSoundManager(boolean defaultMuted) {
+        this.isMuted = defaultMuted;
+        if (!isMuted) {
+            init();
+        }
+    }
+
+    public boolean isMuted() {
+        return isMuted;
+    }
+
+    public void setMuted(boolean muted) {
+        this.isMuted = muted;
+        if (muted) {
+            stopAlert();
+        } else if (toneGenerator == null) {
+            init();
+        }
+    }
+
+    public void toggleMute() {
+        setMuted(!isMuted);
     }
 
     private void init() {
@@ -36,6 +61,10 @@ public class AlertSoundManager {
      * Phát tiếng bíp dồn dập chừng nào trạng thái cảnh báo còn kích hoạt.
      */
     public void startAlert() {
+        if (isMuted) {
+            return;
+        }
+
         if (toneGenerator == null) {
             init();
             if (toneGenerator == null) return;
