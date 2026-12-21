@@ -290,6 +290,41 @@ public class AppMqttClient {
     }
 
     /**
+     * Gửi heartbeat thiết bị lên topic driverguard/heartbeat/{vehicle_id} (QoS 0).
+     * Backend lưu vào bảng device_heartbeat; mất mạng thì bỏ qua như GPS.
+     */
+    public void publishHeartbeat(String vehicleId, String deviceId, Integer batteryPct, float cameraFps) {
+        if (!isConnected() || vehicleId == null || vehicleId.trim().isEmpty()) {
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                String topic = "driverguard/heartbeat/" + vehicleId;
+
+                JsonObject root = new JsonObject();
+                root.addProperty("version", "1.0");
+                root.addProperty("device_id",
+                        deviceId != null && !deviceId.isEmpty() ? deviceId : "android_unknown");
+                root.addProperty("vehicle_id", vehicleId);
+                root.addProperty("timestamp", System.currentTimeMillis() / 1000);
+
+                JsonObject health = new JsonObject();
+                if (batteryPct != null) health.addProperty("battery_pct", batteryPct);
+                health.addProperty("camera_fps", Math.round(cameraFps * 10f) / 10f);
+                root.add("health", health);
+
+                MqttMessage message = new MqttMessage(gson.toJson(root).getBytes());
+                message.setQos(0);
+                mqttClient.publish(topic, message);
+                Log.d(TAG, "💓 [MQTT Heartbeat QoS 0] pin=" + batteryPct + "%, fps=" + cameraFps);
+            } catch (Exception e) {
+                Log.w(TAG, "Lỗi publish heartbeat: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
      * 2. Gửi Cảnh báo an toàn lên topic driverguard/alerts/{vehicle_id}/{alert_type} (QoS 1).
      * - pitch/yaw/perclos có thể null: chỉ gửi chỉ số đo được thật.
      * - pendingJpeg khác null nghĩa là ảnh chưa tải lên được (thường do mất mạng): cất cảnh báo

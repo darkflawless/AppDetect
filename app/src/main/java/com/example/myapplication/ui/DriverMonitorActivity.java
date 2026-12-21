@@ -67,6 +67,12 @@ public class DriverMonitorActivity extends AppCompatActivity {
     private long lastDrowsyAlertTime = 0;
     private long lastDistractedAlertTime = 0;
     private static final long ALERT_COOLDOWN_MS = 10000L; // 10 giây giữa các lần bắn vi phạm
+    // Mất dấu tài xế (che/úp camera) thường kéo dài, nên giãn 30 giây để không gửi dồn
+    private long lastNoFaceAlertTime = 0;
+    private static final long NO_FACE_ALERT_COOLDOWN_MS = 30000L;
+    // Heartbeat báo thiết bị còn chạy (pin, FPS camera), gửi kèm luồng khung hình nên tắt app là ngừng
+    private long lastHeartbeatTime = 0;
+    private static final long HEARTBEAT_INTERVAL_MS = 30000L;
 
     private final ActivityResultLauncher<String[]> permissionsLauncher = registerForActivityResult(
             new ActivityResultContracts.RequestMultiplePermissions(), result -> {
@@ -216,7 +222,25 @@ public class DriverMonitorActivity extends AppCompatActivity {
         detectionPipeline.processFrame(bitmap, timestampMs, (detections, dResult, fps, imgW, imgH) -> {
             runOnUiThread(() -> uiManager.updateUI(detections, dResult, fps, imgW, imgH));
             checkAndSendAlerts(bitmap, detections, dResult);
+            maybeSendHeartbeat(fps);
         });
+    }
+
+    /** Gửi heartbeat 30 giây/lần trong lúc camera đang giám sát (pin + FPS camera). */
+    private void maybeSendHeartbeat(float fps) {
+        long now = System.currentTimeMillis();
+        if (now - lastHeartbeatTime < HEARTBEAT_INTERVAL_MS) return;
+        lastHeartbeatTime = now;
+
+        android.os.BatteryManager bm = (android.os.BatteryManager) getSystemService(BATTERY_SERVICE);
+        Integer batteryPct = null;
+        if (bm != null) {
+            int pct = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            if (pct >= 0 && pct <= 100) batteryPct = pct;
+        }
+        String deviceId = android.provider.Settings.Secure.getString(getContentResolver(),
+                android.provider.Settings.Secure.ANDROID_ID);
+        AppMqttClient.getInstance().publishHeartbeat(getTargetVehicle(), deviceId, batteryPct, fps);
     }
 
     /**
@@ -248,6 +272,15 @@ public class DriverMonitorActivity extends AppCompatActivity {
             if (now - lastDistractedAlertTime > ALERT_COOLDOWN_MS) {
                 lastDistractedAlertTime = now;
                 sendAlertWithSnapshot(currentFrame, dResult, "DISTRACTION", "HIGH",
+                        targetVehicle, targetDriver, targetShift, lat, lng, speedKmh);
+            }
+        }
+
+        // 3. Mất dấu tài xế quá 3 giây (che/úp/quay camera đi chỗ khác): báo về trung tâm (NO_FACE)
+        if (dResult != null && dResult.isFaceMissing && !dResult.isDrowsy) {
+            if (now - lastNoFaceAlertTime > NO_FACE_ALERT_COOLDOWN_MS) {
+                lastNoFaceAlertTime = now;
+                sendAlertWithSnapshot(currentFrame, dResult, "NO_FACE", "HIGH",
                         targetVehicle, targetDriver, targetShift, lat, lng, speedKmh);
             }
         }
